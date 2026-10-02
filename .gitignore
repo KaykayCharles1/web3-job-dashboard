@@ -1,0 +1,16 @@
+# Dependencies
+node_modules/
+
+# Next.js build outputs
+.next/
+out/
+
+# Production/Distribution builds
+dist/
+build/
+
+# Environment variables (Crucial for security!)
+.env
+.env.local
+.env.production
+.env*.local

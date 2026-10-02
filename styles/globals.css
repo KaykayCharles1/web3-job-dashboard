@@ -1,0 +1,10 @@
+/* Tailwind v4 (default in current create-next-app). On Tailwind v3 replace the
+   line below with:  @tailwind base; @tailwind components; @tailwind utilities; */
+@import "tailwindcss";
+
+:root { color-scheme: dark; }
+
+/* Keep the emerald focus ring consistent and respect reduced motion. */
+@media (prefers-reduced-motion: reduce) {
+  .animate-pulse, .animate-spin { animation: none !important; }
+}
