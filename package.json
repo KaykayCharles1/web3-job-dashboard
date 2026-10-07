@@ -23,6 +23,7 @@
   "homepage": "https://github.com/KaykayCharles1/web3-job-dashboard#readme",
   "dependencies": {
     "@solana/web3.js": "^1.99.0",
+    "@supabase/supabase-js": "^2.117.2",
     "ethers": "^6.17.0",
     "lucide-react": "^1.48.0",
     "next": "^16.3.7",

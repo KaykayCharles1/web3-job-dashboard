@@ -68,3 +68,14 @@ export interface SolscanToken {
   metadata?: Record<string, unknown>;
   [key: string]: unknown;
 }
+
+
+export type BookmarkStatus = "to_contact" | "contacted" | "replied" | "passed";
+export interface Bookmark {
+  leadId: string;
+  lead: Lead;
+  status: BookmarkStatus;
+  note: string;
+  savedAt: string;
+  updatedAt: string;
+}

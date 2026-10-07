@@ -1,13 +1,19 @@
 import type { ConstructorFields, DecodeSource } from "../types/types";
+import { normalizeWebsite } from "./format";
 
 interface AbiParam { name?: string; type: string; components?: AbiParam[] }
 interface NamedArg { name: string; value: unknown }
 
+type FieldKey = keyof ConstructorFields;
+const FIELD_KEYS: FieldKey[] = ["name", "symbol", "website", "twitter", "imageUri"];
+// Fields we are allowed to guess from a value's shape when the parameter name is unknown.
+const CONTENT_KEYS = ["twitter", "website", "imageUri"] as const;
+
 /* ───────────── 1. Name matching ───────────── */
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
 
-// Normalised (lowercase, no underscores) so `_socialX`, `socialX`, `social_x` all match.
-const ALIASES: Record<keyof ConstructorFields, string[]> = {
+// Normalised (lowercase, no underscores) so `_socialX`, `socialX`, `name_` all match.
+const ALIASES: Record<FieldKey, string[]> = {
   name: ["name", "tokenname", "projectname"],
   symbol: ["symbol", "tokensymbol", "ticker"],
   website: ["socialwebsite", "website", "websiteurl", "weburl", "homepage", "site", "socialsite"],
@@ -15,18 +21,58 @@ const ALIASES: Record<keyof ConstructorFields, string[]> = {
   imageUri: ["imageuri", "image", "imageurl", "logo", "logouri", "logourl", "icon", "iconuri", "tokenimage"],
 };
 
+function fieldForName(name: string): FieldKey | undefined {
+  const key = norm(name);
+  return FIELD_KEYS.find((f) => ALIASES[f].includes(key));
+}
+
 export function mapNamedArgs(args: NamedArg[]): ConstructorFields {
   const out: ConstructorFields = {};
   for (const arg of args) {
     if (typeof arg.value !== "string" || !arg.value.trim()) continue;
-    const key = norm(arg.name);
-    for (const field of Object.keys(ALIASES) as (keyof ConstructorFields)[]) {
-      if (!out[field] && ALIASES[field].includes(key)) out[field] = arg.value.trim();
-    }
+    const field = fieldForName(arg.name);
+    if (field && !out[field]) out[field] = arg.value.trim();
   }
   return out;
 }
 const hasFields = (f: ConstructorFields) => Object.values(f).some(Boolean);
+
+/** Every string inside a value, however deeply nested (tuples, arrays, JSON-looking strings). */
+function flattenStrings(value: unknown, depth = 0): string[] {
+  if (depth > 4) return [];
+  if (typeof value === "string") {
+    const t = value.trim();
+    if (t.startsWith("[") || t.startsWith("{")) {
+      try {
+        return flattenStrings(JSON.parse(t), depth + 1);
+      } catch {
+        /* not JSON, treat as plain text */
+      }
+    }
+    return t ? [t] : [];
+  }
+  if (Array.isArray(value)) return value.flatMap((v) => flattenStrings(v, depth + 1));
+  if (value && typeof value === "object") return Object.values(value).flatMap((v) => flattenStrings(v, depth + 1));
+  return [];
+}
+
+/**
+ * Named parameters first. Then, for X / website / image that no parameter name
+ * covered, look at the shape of the remaining values (this is what catches links
+ * hidden inside a `socials_` tuple). A parameter that IS named website but is
+ * empty is respected: we do not go hunting for a different link.
+ */
+function fromArgs(args: NamedArg[]): ConstructorFields {
+  const fields = mapNamedArgs(args);
+  const declared = new Set(args.map((a) => fieldForName(a.name)));
+  const used = new Set(Object.values(fields));
+  const leftovers = args.flatMap((a) => flattenStrings(a.value)).filter((s) => !used.has(s));
+  const guessed = classifyStrings(leftovers);
+  for (const key of CONTENT_KEYS) {
+    if (!fields[key] && !declared.has(key) && guessed[key]) fields[key] = guessed[key];
+  }
+  return fields;
+}
 
 /* ───────────── 2. Blockscout's pre-decoded args ───────────── */
 // Shape: [[value, { name, type, internalType }], ...]
@@ -73,9 +119,12 @@ function readDynamic(hex: string, offset: number): string | null {
   return data.length === len * 2 ? data : null;
 }
 
+const ARRAY_RE = /^(.*)\[(\d*)\]$/;
+const MAX_ITEMS = 256;
+
 function isDynamic(p: AbiParam): boolean {
   if (p.type === "string" || p.type === "bytes" || p.type.endsWith("[]")) return true;
-  const fixed = p.type.match(/^(.*)\[(\d+)\]$/);
+  const fixed = p.type.match(ARRAY_RE);
   if (fixed) return isDynamic({ ...p, type: fixed[1] });
   if (p.type === "tuple") return (p.components ?? []).some(isDynamic);
   return false;
@@ -83,7 +132,7 @@ function isDynamic(p: AbiParam): boolean {
 /** Head slots a param occupies (static tuples / fixed arrays span several). */
 function slotCount(p: AbiParam): number {
   if (isDynamic(p)) return 1;
-  const fixed = p.type.match(/^(.*)\[(\d+)\]$/);
+  const fixed = p.type.match(ARRAY_RE);
   if (fixed) return Number(fixed[2]) * slotCount({ ...p, type: fixed[1] });
   if (p.type === "tuple") return (p.components ?? []).reduce((n, c) => n + slotCount(c), 0);
   return 1;
@@ -106,28 +155,63 @@ function decodeStatic(type: string, w: string): unknown {
   return null;
 }
 
+/**
+ * `pos` is where this param's head slot sits; `base` is the start of the enclosing
+ * tuple / array body. Dynamic values store an offset (relative to `base`) there.
+ */
+function decodeValue(hex: string, p: AbiParam, base: number, pos: number): unknown {
+  if (isDynamic(p)) {
+    const off = toInt(word(hex, pos));
+    return off === null ? null : decodeAt(hex, p, base + off);
+  }
+  return decodeAt(hex, p, pos); // static values live inline
+}
+
+function decodeAt(hex: string, p: AbiParam, at: number): unknown {
+  if (p.type === "string" || p.type === "bytes") {
+    const data = readDynamic(hex, at);
+    return data === null ? null : p.type === "string" ? utf8(data) : "0x" + data;
+  }
+  const arr = p.type.match(ARRAY_RE);
+  if (arr) {
+    const inner: AbiParam = { ...p, type: arr[1] };
+    let count: number;
+    let start = at;
+    if (arr[2] === "") {
+      const len = toInt(word(hex, at));
+      if (len === null || len > MAX_ITEMS) return null;
+      count = len;
+      start = at + 32;
+    } else {
+      count = Number(arr[2]);
+      if (count > MAX_ITEMS) return null;
+    }
+    const step = slotCount(inner) * 32;
+    return Array.from({ length: count }, (_, i) => decodeValue(hex, inner, start, start + i * step));
+  }
+  if (p.type === "tuple") {
+    let pos = at;
+    return (p.components ?? []).map((c) => {
+      const v = decodeValue(hex, c, at, pos);
+      pos += slotCount(c) * 32;
+      return v;
+    });
+  }
+  const w = word(hex, at);
+  return w ? decodeStatic(p.type, w) : null;
+}
+
 /** Decodes constructor calldata (no selector) against the constructor's ABI inputs. */
 export function decodeConstructorArgs(inputs: AbiParam[], rawHex: string): NamedArg[] | null {
   const hex = cleanHex(rawHex);
   if (!isHex(hex)) return null;
   const out: NamedArg[] = [];
-  let head = 0;
+  let pos = 0;
   for (let i = 0; i < inputs.length; i++) {
     const p = inputs[i];
-    const w = word(hex, head);
-    if (!w) return null;
-    let value: unknown = null;
-    if (p.type === "string" || p.type === "bytes") {
-      const off = toInt(w);
-      if (off === null) return null;
-      const data = readDynamic(hex, off);
-      if (data === null) return null;
-      value = p.type === "string" ? utf8(data) : "0x" + data;
-    } else if (slotCount(p) === 1 && !isDynamic(p)) {
-      value = decodeStatic(p.type, w);
-    }
-    head += slotCount(p) * 32;
-    out.push({ name: p.name || `arg${i}`, value });
+    if (word(hex, pos) === null) return null;
+    out.push({ name: p.name || `arg${i}`, value: decodeValue(hex, p, 0, pos) });
+    pos += slotCount(p) * 32;
   }
   return out;
 }
@@ -160,7 +244,8 @@ export function classifyStrings(strings: string[]): ConstructorFields {
   for (const s of strings) {
     if (!out.twitter && (/(?:^|\/\/|\.)(?:twitter\.com|x\.com)\//i.test(s) || /^@\w{1,15}$/.test(s))) out.twitter = s;
     else if (!out.imageUri && /^(ipfs:\/\/|ar:\/\/|data:image\/|https?:\/\/\S+\.(png|jpe?g|gif|webp|svg)(\?\S*)?$|https?:\/\/\S*\/ipfs\/)/i.test(s)) out.imageUri = s;
-    else if (!out.website && /^(https?:\/\/|www\.)/i.test(s)) out.website = s;
+    // A website must be a real site: Telegram, Discord, linktr.ee etc. are skipped here.
+    else if (!out.website && /^(https?:\/\/|www\.)/i.test(s) && normalizeWebsite(s)) out.website = s;
     else if (!/^https?:\/\//i.test(s)) plain.push(s);
   }
   if (plain[0]) out.name = plain[0];
@@ -174,24 +259,36 @@ export function extractLeadFields(input: {
   abi?: unknown;
   constructorArgsHex?: string | null;
 }): { fields: ConstructorFields; source: DecodeSource } {
-  // a) Trust Blockscout's own decoding first.
-  const fromApi = mapNamedArgs(fromBlockscoutDecoded(input.decodedArgs));
-  if (hasFields(fromApi)) return { fields: fromApi, source: "blockscout" };
+  const fields: ConstructorFields = {};
+  let source = "none" as DecodeSource;
+
+  // Only fills gaps, so an earlier (more trustworthy) source is never overwritten.
+  const fill = (extra: ConstructorFields, src: DecodeSource) => {
+    for (const k of FIELD_KEYS) {
+      if (!fields[k] && extra[k]) {
+        fields[k] = extra[k];
+        if (source === "none") source = src;
+      }
+    }
+  };
+
+  // a) Blockscout's own decoding first.
+  fill(fromArgs(fromBlockscoutDecoded(input.decodedArgs)), "blockscout");
 
   const hex = input.constructorArgsHex?.trim();
-  if (!hex) return { fields: {}, source: "none" };
+  if (!hex) return { fields, source };
 
-  // b) Decode raw hex with the verified ABI's constructor.
-  if (Array.isArray(input.abi)) {
+  // b) Decode the raw hex with the verified ABI, including tuples and arrays, to fill what is still missing.
+  if (FIELD_KEYS.some((k) => !fields[k]) && Array.isArray(input.abi)) {
     const ctor = (input.abi as { type?: string; inputs?: AbiParam[] }[]).find((i) => i.type === "constructor");
     if (ctor?.inputs?.length) {
       const decoded = decodeConstructorArgs(ctor.inputs, hex);
-      const fields = decoded ? mapNamedArgs(decoded) : {};
-      if (hasFields(fields)) return { fields, source: "abi" };
+      if (decoded) fill(fromArgs(decoded), "abi");
     }
   }
 
-  // c) Last resort: no usable ABI, so infer from content.
-  const guessed = classifyStrings(scanForStrings(hex));
-  return hasFields(guessed) ? { fields: guessed, source: "heuristic" } : { fields: {}, source: "none" };
+  // c) Last resort when nothing at all was found: infer everything from content.
+  if (!hasFields(fields)) fill(classifyStrings(scanForStrings(hex)), "heuristic");
+
+  return { fields, source };
 }
