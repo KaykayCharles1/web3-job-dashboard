@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { apiFetch, readTeamCode, saveTeamCode } from "@/utils/api";
 import { RefreshCw, Radar, Search } from "lucide-react";
 import ChainSelector from "@/components/chainselector";
 import LeadsTable from "@/components/leadstable";
@@ -11,6 +12,8 @@ import { useChainStatuses, useFetchLeads } from "@/hooks/useFetchLeads";
 import { CHAINS, getChain } from "@/lib/chains";
 import { USE_MOCK } from "@/lib/config";
 import type { ChainId } from "@/types/types";
+
+
 
 type SortKey = "newest" | "oldest" | "name";
 type View = "live" | "saved";
@@ -24,7 +27,7 @@ function useNow(ms: number) {
   return now;
 }
 
-export default function Page() {
+function Dashboard() {
   const [view, setView] = useState<View>("live");
   const [chainId, setChainId] = useState<ChainId>("base");
   const [missingOnly, setMissingOnly] = useState(false);
@@ -172,4 +175,57 @@ export default function Page() {
       )}
     </main>
   );
+}
+
+export default function Page() {
+  const [state, setState] = useState<"checking" | "locked" | "open">("checking");
+  const [error, setError] = useState<string | null>(null);
+
+  const check = useCallback(async () => {
+    try {
+      const res = await apiFetch("/api/auth");
+      if (res.ok) {
+        setState("open");
+        setError(null);
+        return;
+      }
+      setState("locked");
+      setError(
+        res.status === 500
+          ? "The server is missing TEAM_ACCESS_CODE."
+          : readTeamCode()
+            ? "That team code was not accepted."
+            : null,
+      );
+    } catch {
+      setState("locked");
+      setError("Could not reach the server.");
+    }
+  }, []);
+
+  useEffect(() => {
+    check();
+  }, [check]);
+
+  if (state === "checking") {
+    return (
+      <main className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
+        <p className="text-zinc-500">Loading…</p>
+      </main>
+    );
+  }
+  if (state === "locked") {
+    return (
+      <main className="mx-auto max-w-7xl px-4 py-16 sm:px-6 lg:px-8">
+        <TeamCodeGate
+          error={error}
+          onSubmit={(code) => {
+            saveTeamCode(code);
+            check();
+          }}
+        />
+      </main>
+    );
+  }
+  return <Dashboard />;
 }

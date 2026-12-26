@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { checkTeamAccess } from "@/utils/teamAuth";
 
 export const dynamic = "force-dynamic";
 
@@ -9,6 +10,10 @@ export const dynamic = "force-dynamic";
  * to the same { data: SolscanToken[] } shape.
  */
 export async function GET(req: NextRequest) {
+  const access = checkTeamAccess(req);
+  if (access === "unconfigured") return NextResponse.json({ error: "TEAM_ACCESS_CODE is not set on the server" }, { status: 500 });
+  if (access === "denied") return NextResponse.json({ error: "Wrong or missing team code" }, { status: 401 });
+  
   const key = process.env.SOLSCAN_API_KEY; // ← paste your key in .env.local
   if (!key) return NextResponse.json({ error: "SOLSCAN_API_KEY is not set" }, { status: 500 });
 

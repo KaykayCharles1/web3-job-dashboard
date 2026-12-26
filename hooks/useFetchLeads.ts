@@ -5,6 +5,7 @@ import { LEAD_LIMIT, USE_MOCK } from "../lib/config";
 import { CHAINS, getChain } from "../lib/chains";
 import { extractLeadFields } from "../utils/decoder";
 import { normalizeTwitter, normalizeWebsite, resolveImage } from "../utils/format";
+import { apiFetch } from "../utils/api";
 import { buildMockBlockscout, buildMockSolscan } from "../utils/mock";
 import type {
   BlockscoutDetail, BlockscoutListItem, ChainConfig, ChainId, ChainStatus,
@@ -19,8 +20,17 @@ const sleep = (ms: number, signal: AbortSignal) =>
   });
 
 async function getJson<T>(url: string, signal: AbortSignal): Promise<T> {
-  const res = await fetch(url, { signal, headers: { accept: "application/json" } });
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText} from ${new URL(url, location.origin).host}`);
+  const res = await apiFetch(url, { signal });
+  if (!res.ok) {
+    let detail = res.statusText;
+    try {
+      const body = await res.json();
+      if (body?.error) detail = String(body.error);
+    } catch {
+      /* not JSON */
+    }
+    throw new Error(`${res.status} ${detail}`);
+  }
   return res.json() as Promise<T>;
 }
 
@@ -78,6 +88,8 @@ function leadFromBlockscout(chain: ChainConfig, item: any, detail: any): Lead {
   });
 }
 
+const detailCache = new Map<string, BlockscoutDetail>();
+
 async function fetchEvmLeads(chain: ChainConfig, signal: AbortSignal): Promise<Lead[]> {
   let items: any[] = [];
   let loadDetail: (item: any) => Promise<any | null>;
@@ -95,10 +107,21 @@ async function fetchEvmLeads(chain: ChainConfig, signal: AbortSignal): Promise<L
     // Skip contracts with no constructor args: there is nothing to decode, and it saves a request each.
     items = (list.items ?? []).filter((it) => it.has_constructor_args);
 
-    loadDetail = (it) =>
-      getJson<BlockscoutDetail> (
-        `/api/blockscout?chain=${chain.chainId}&action=detail&address=${it.address.hash}`, signal)
-        .catch(() => null);
+    loadDetail = async (it) => {
+      const cacheKey = `${chain.chainId}:${it.address.hash}`;
+      const known = detailCache.get(cacheKey);
+      if (known) return known;
+      try {
+        const detail = await getJson<BlockscoutDetail>(
+          `/api/blockscout?chain=${chain.chainId}&action=detail&address=${it.address.hash}`,
+          signal,
+        );
+        detailCache.set(cacheKey, detail);
+        return detail;
+      } catch {
+        return null;
+      }
+    };
   }
 
   const top = items.slice(0, LEAD_LIMIT);
@@ -146,7 +169,7 @@ async function fetchLeads(chainId: ChainId, signal: AbortSignal): Promise<Lead[]
 
 interface LeadsState { leads: Lead[]; loading: boolean; error: string | null; updatedAt: number | null }
 
-export function useFetchLeads(chainId: ChainId, refreshMs = 300_000) {
+export function useFetchLeads(chainId: ChainId, refreshMs = 120_000) {
   const [state, setState] = useState<LeadsState>({ leads: [], loading: true, error: null, updatedAt: null });
   const runRef = useRef<(silent: boolean) => Promise<void>>(async () => {});
 
@@ -201,7 +224,7 @@ async function pingChain(chain: ChainConfig, signal: AbortSignal): Promise<Chain
   }
 }
 
-export function useChainStatuses(intervalMs = 30_000) {
+export function useChainStatuses(intervalMs = 300_000) {
   const [statuses, setStatuses] = useState<Record<ChainId, ChainStatus>>(
     () => Object.fromEntries(CHAINS.map((c) => [c.id, { state: "checking" }])) as Record<ChainId, ChainStatus>,
   );
