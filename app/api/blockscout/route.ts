@@ -15,7 +15,7 @@ const ADDRESS_RE = /^0x[a-fA-F0-9]{40}$/;
  * enable it by uncommenting the line below.
  */
 const FREE_INSTANCE_HOSTS: Record<string, string> = {
-  // "8453": "https://base.blockscout.com",
+    "8453": "https://base.blockscout.com",
 };
 
 // How long each kind of response is reused (milliseconds).
